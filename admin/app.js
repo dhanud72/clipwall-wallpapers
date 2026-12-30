@@ -4,10 +4,13 @@ const R='/repos/dhanud72/clipwall-admin',PUB='dhanud72/clipwall-wallpapers',PER=
 const $=i=>document.getElementById(i),el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e},cap=s=>s?s[0].toUpperCase()+s.slice(1):'',nap=t=>new Promise(r=>setTimeout(r,t));
 let key='',S={items:[]},live=[],job={},tab='all',sel=new Set(),edits=new Map(),saving=false,saveErr='',up=null,limit=60;const cards=new Map(),urls=new Map();
 const say=t=>{$('say').textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$('say').textContent='',4000)};
-async function api(path,{method='GET',body,raw,quiet}={}){
+/* GitHub allows about 80 writes a minute and 500 an hour: when it asks for a break, wait and go on by itself. */
+let pause=0;
+async function api(path,o={}){for(let t=0;;t++)try{return await ask(path,o)}catch(e){if(!e.wait||t>90)throw e;pause=Date.now()+e.wait*1000;draw();await nap(e.wait*1000);pause=0}}
+async function ask(path,{method='GET',body,raw,quiet}={}){
   const r=await fetch('https://api.github.com'+path,{method,cache:'no-store',headers:{authorization:'Bearer '+key,accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','x-github-api-version':'2022-11-28'},body:body&&JSON.stringify(body)});
   if(r.ok)return raw?r.blob():r.status===204?null:r.json();
-  const e=Error(r.status===401?'The key is wrong or no longer valid':r.status===404?'Not found':r.status===403||r.status===429?'GitHub said no, or asked us to slow down':'GitHub answered '+r.status);e.status=r.status;if(r.status===401&&!quiet)logout('Your key is no longer valid. Please log in again.');throw e}
+  const e=Error(r.status===401?'The key is wrong or no longer valid':r.status===404?'Not found':r.status===403||r.status===429?'GitHub said no, or asked us to slow down':'GitHub answered '+r.status);e.status=r.status;if(r.status===403||r.status===429){const m=await r.text().catch(()=>''),left=r.headers.get('x-ratelimit-remaining')==='0';if(left||r.headers.get('retry-after')||/rate limit|abuse/i.test(m))e.wait=Math.min(900,Math.max(1,+r.headers.get('retry-after')||(left?+r.headers.get('x-ratelimit-reset')-Date.now()/1000:60)))}if(r.status===401&&!quiet)logout('Your key is no longer valid. Please log in again.');throw e}
 const b64=t=>{const u=new TextEncoder().encode(t);let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)},unb64=t=>new TextDecoder().decode(Uint8Array.from(atob(t.replace(/\s/g,'')),c=>c.charCodeAt(0)));
 async function file(p){const j=await api(R+'/contents/'+p);return{sha:j.sha,text:j.content?unb64(j.content):await(await api(R+'/git/blobs/'+j.sha,{raw:true})).text()}}
 const maybe=async p=>{try{return JSON.parse((await file(p)).text)}catch(e){if(e.status===404)return null;throw e}};
@@ -30,24 +33,28 @@ addEventListener('beforeunload',e=>{if(edits.size||saving||up)e.preventDefault()
 
 /* ---- new files ---- */
 const read=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.slice(r.result.indexOf(',')+1));r.onerror=()=>no(Error('This file could not be read'));r.readAsDataURL(f)});
+let failed=[];
 async function addAll(list){
+  if(!up)failed=[];
   const fs=[...list];if(!fs.length)return;if(up){up.files.push(...fs);up.all+=fs.length;return draw()}
-  up={files:fs,n:0,all:fs.length};let good=0;draw();let wake=await navigator.wakeLock?.request('screen').catch(()=>null);
+  up={files:fs,n:0,all:fs.length};let good=0,told=0,box=[];const start=async()=>{told=good;try{await put('prepare.json',JSON.stringify({at:Date.now()}),'Prepare');job.prepare={on:true,wait:true,at:Date.now()}}catch(e){say('Could not start preparing: '+e.message)}};
+  // Files go in groups of 8, and preparing starts after every 40: if the page is closed half-way, what was sent is not lost.
+  const post=async()=>{const now=box;box=[];if(!now.length)return;for(let t=0;;t++)try{let head=null,base;try{head=(await api(R+'/git/ref/heads/inbox')).object.sha;base=(await api(R+'/git/commits/'+head)).tree.sha}catch(e){if(e.status!==404)throw e}
+      const tree=await api(R+'/git/trees',{method:'POST',body:{...(base&&{base_tree:base}),tree:now.flatMap(f=>[{path:'in/'+f.id+'/file',mode:'100644',type:'blob',sha:f.sha},{path:'in/'+f.id+'/meta.json',mode:'100644',type:'blob',content:JSON.stringify({name:f.name,rights:false})}])}}),c=await api(R+'/git/commits',{method:'POST',body:{message:now.length+' new files',tree:tree.sha,parents:head?[head]:[]}});
+      head?await api(R+'/git/refs/heads/inbox',{method:'PATCH',body:{sha:c.sha}}):await api(R+'/git/refs',{method:'POST',body:{ref:'refs/heads/inbox',sha:c.sha}});break}catch(e){if(e.status!==409&&e.status!==422||t>5){say(now.length+' files could not be sent: '+e.message);up.lost=(up.lost||0)+now.length;return}await nap(700*(t+1))}
+    good+=now.length;if(good-told>=40)await start()};
+  draw();let wake=await navigator.wakeLock?.request('screen').catch(()=>null);
   while(up.files.length){const f=up.files.shift();up.name=f.name;draw();try{
     if(!/^(image|video)\//.test(f.type)&&!/\.(mkv|gif|webp|mp4|mov|webm|3gp|jpe?g|png)$/i.test(f.name))throw Error('not a picture or video');if(/hei[cf]$/i.test(f.name+f.type))throw Error('HEIC photos do not work, please use JPG');if(f.size>70e6)throw Error('too big, at most 70 MB');if(!f.size)throw Error('empty file');
-    const id=crypto.randomUUID(),film=await api(R+'/git/blobs',{method:'POST',body:{content:await read(f),encoding:'base64'}}),meta=await api(R+'/git/blobs',{method:'POST',body:{content:JSON.stringify({name:f.name,rights:false}),encoding:'utf-8'}});
-    for(let t=0;;t++)try{let head=null,base;try{head=(await api(R+'/git/ref/heads/inbox')).object.sha;base=(await api(R+'/git/commits/'+head)).tree.sha}catch(e){if(e.status!==404)throw e}
-      const tree=await api(R+'/git/trees',{method:'POST',body:{...(base&&{base_tree:base}),tree:[['file',film],['meta.json',meta]].map(([n,b])=>({path:'in/'+id+'/'+n,mode:'100644',type:'blob',sha:b.sha}))}}),c=await api(R+'/git/commits',{method:'POST',body:{message:'New file',tree:tree.sha,parents:head?[head]:[]}});
-      head?await api(R+'/git/refs/heads/inbox',{method:'PATCH',body:{sha:c.sha}}):await api(R+'/git/refs',{method:'POST',body:{ref:'refs/heads/inbox',sha:c.sha}});break}catch(e){if(e.status!==409&&e.status!==422||t>5)throw e;await nap(700*(t+1))}
-    good++}catch(e){say(f.name+': '+e.message)}up.n++;draw()}
-  up=null;wake?.release?.();if(good){try{await put('prepare.json',JSON.stringify({at:Date.now()}),'Prepare');job.prepare={on:true,wait:true,at:Date.now()}}catch(e){say('Could not start preparing: '+e.message)}}draw()}
+    const film=await api(R+'/git/blobs',{method:'POST',body:{content:await read(f),encoding:'base64'}});box.push({id:crypto.randomUUID(),sha:film.sha,name:f.name})}catch(e){failed.push(f.name+' ('+e.message+')');say(f.name+': '+e.message)}up.n++;draw();if(box.length>=8||!up.files.length)await post()}
+  if(up.lost)failed.push(up.lost+' files were not sent, please add them again');up=null;wake?.release?.();if(good>told)await start();draw()}
 
 /* ---- looking for news ---- */
 const fresh=j=>j&&Date.now()-j.at<20*60e3;
 async function look(){
   if(!key||document.hidden)return;try{
-    const was=job;const[p,q]=await Promise.all([maybe('status-prepare.json'),maybe('status-publish.json')]);job={prepare:was.prepare?.wait&&(!p||p.at<was.prepare.at)&&fresh(was.prepare)?was.prepare:p,publish:was.publish?.wait&&(!q||q.at<was.publish.at)&&fresh(was.publish)?was.publish:q};
-    if(was.prepare?.on||was.publish?.on||!look.n){if(!edits.size&&!saving){const s=JSON.parse((await file('state.json')).text);if(!edits.size&&!saving)S=s}live=await maybe('published.json')||[]}
+    const was=job,first=!look.n;const[p,q,s0,l0]=await Promise.all([maybe('status-prepare.json'),maybe('status-publish.json'),first&&file('state.json'),first&&maybe('published.json')]);job={prepare:was.prepare?.wait&&(!p||p.at<was.prepare.at)&&fresh(was.prepare)?was.prepare:p,publish:was.publish?.wait&&(!q||q.at<was.publish.at)&&fresh(was.publish)?was.publish:q};
+    if(was.prepare?.on||was.publish?.on||!look.n){if(!edits.size&&!saving){const s=JSON.parse((s0||await file('state.json')).text);if(!edits.size&&!saving)S=s}live=(first?l0:await maybe('published.json'))||[]}
     if(was.publish?.on&&job.publish&&!job.publish.on)say(job.publish.error?'Publishing did not finish':'Published for everyone');look.n=1;look.err=''}catch(e){look.err=e.message}draw()}
 (async()=>{for(;;){await nap(job.prepare?.on||job.publish?.on?6000:45000);if(key)await look()}})();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&key)look()});
 
@@ -66,13 +73,13 @@ function card(i){
   c.append(el('div',{className:'in'},title,cat,el('label',{className:'r'},ok,'I may use this one'),el('div',{className:'sm'},...(i.gone?[el('button',{textContent:'Put back',onclick:()=>set([i.id],{gone:false})})]:[el('button',{textContent:i.hide?'Show':'Hide',onclick:()=>set([i.id],{hide:!i.hide})}),el('button',{textContent:'Remove',onclick:()=>remove([i.id])})]))));return c}
 function remove(ids){set(ids,{gone:true});ids.forEach(i=>sel.delete(i));say(ids.length+' removed. Nothing is lost: see Removed.');draw()}
 function bar(){$('bar').hidden=!sel.size;$('cnt').textContent=sel.size+' chosen'}
-function note(){const a=job.prepare,b=job.publish,o=[];if(up)o.push('Sending '+(up.n+1)+' of '+up.all+': '+up.name+'. Keep this page open.');if(a?.on&&fresh(a))o.push(a.all?'Preparing and sorting '+a.done+' of '+a.all+'...':'Getting ready, this takes a minute or two. You can close the page.');else if(a?.error&&fresh(a))o.push('Preparing stopped: '+a.error);if(a?.bad?.length&&fresh(a))o.push('Could not use: '+a.bad.map(x=>x.name+' ('+x.why+')').join(', '));
-  if(b?.on&&fresh(b))o.push((b.text||'Publishing')+(b.all?' '+(b.done||0)+' of '+b.all:'')+'... You can close the page.');else if(b?.error)o.push('Publishing did not finish: '+b.error);if(saveErr)o.push('Not saved yet, trying again: '+saveErr);else if(edits.size||saving)o.push('Saving...');if(look.err)o.push(look.err);if(!o.length)o.push(live.length+' online for everyone.');return o.join(' ')}
+function note(){const a=job.prepare,b=job.publish,o=[];if(up)o.push('Sending '+(up.n+1)+' of '+up.all+': '+up.name+'. Keep this page open.');if(failed.length)o.push('Not added: '+failed.slice(0,5).join(', ')+(failed.length>5?' and '+(failed.length-5)+' more':'')+'.');if(pause>Date.now())o.push('GitHub asks for a short break. It goes on by itself in about '+Math.ceil((pause-Date.now())/60000)+' min.');if(a?.on&&fresh(a))o.push(a.all?'Preparing and sorting '+a.done+' of '+a.all+'...':'Getting ready, this takes a minute or two. You can close the page.');else if(a?.error&&fresh(a))o.push('Preparing stopped: '+a.error);if(a?.bad?.length&&fresh(a))o.push('Could not use: '+a.bad.map(x=>x.name+' ('+x.why+')').join(', '));
+  if(b?.on&&fresh(b))o.push((b.text||'Publishing')+(b.all?' '+(b.done||0)+' of '+b.all:'')+'... You can close the page.');else if(b?.error)o.push('Publishing did not finish: '+b.error);if(saveErr)o.push('Not saved yet, trying again: '+saveErr);else if(edits.size||saving)o.push('Saving...');if(look.err)o.push(look.err);if(!o.length&&look.n)o.push(live.length+' online for everyone.');return o.join(' ')}
 function draw(){
-  const a=S.items.filter(i=>!i.gone),N=changes(),ch=N.add+N.change+N.gone,on=job.publish?.on&&fresh(job.publish);$('sum').textContent=a.length+' wallpapers, '+N.ready+' ready for the app, '+Math.round(a.filter(ready).reduce((s,i)=>s+i.size,0)/1e6)+' MB';$('note').textContent=note();$('pub').disabled=!ch||on||!N.ready||edits.size||saving;$('pub').textContent=on?'Publishing...':ch?'Publish ('+ch+')':'Published';
+  const a=S.items.filter(i=>!i.gone),N=changes(),ch=N.add+N.change+N.gone,on=job.publish?.on&&fresh(job.publish);$('sum').textContent=!look.n?'Loading your wallpapers...':a.length+' wallpapers, '+N.ready+' ready for the app, '+Math.round(a.filter(ready).reduce((s,i)=>s+i.size,0)/1e6)+' MB';$('note').textContent=note();$('pub').disabled=!ch||on||!N.ready||edits.size||saving;$('pub').textContent=on?'Publishing...':ch?'Publish ('+ch+')':'Published';
   $('nav').replaceChildren(...['all','check',...CATS,'hidden','gone'].map(k=>el('button',{onclick:()=>{tab=k;limit=60;scrollTo(0,0);draw()},ariaPressed:tab===k},TABS[k]?TABS[k][0]:cap(k),el('span',{textContent:S.items.filter(test(k)).length}))));
   const all=shown(),s=all.slice(0,limit),keep=new Set(s.map(i=>i.id)),on2=new Set(live.map(e=>e.id));s.forEach((i,x)=>{const k=JSON.stringify(i)+on2.has(i.id)+sel.has(i.id);let c=cards.get(i.id);if(!c||c.k!==k){const f=document.activeElement;if(!(c&&c.e.contains(f)&&f.tagName==='INPUT'&&f.type!=='checkbox')){const e=card(i);c?.e.replaceWith(e);cards.set(i.id,c={k,e})}}if($('grid').children[x]!==c.e)$('grid').insertBefore(c.e,$('grid').children[x]||null)});
-  for(const[f,c]of cards)if(!keep.has(f)){c.e.remove();cards.delete(f)}$('none').hidden=all.length>0;$('none').textContent=S.items.length?'Nothing here.':'Tap "Add wallpapers" to begin.';bar()}
+  for(const[f,c]of cards)if(!keep.has(f)){c.e.remove();cards.delete(f)}$('none').hidden=all.length>0;$('none').textContent=S.items.length?'Nothing here.':!look.n?'Loading your wallpapers...':'Tap "Add wallpapers" to begin.';bar()}
 addEventListener('scroll',()=>{if(innerHeight+scrollY>document.body.scrollHeight-1500&&limit<shown().length){limit+=60;draw()}},{passive:true});
 
 /* ---- log in ---- */
